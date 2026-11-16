@@ -1,0 +1,2 @@
+# Yamanes-love-life
+Mooo
