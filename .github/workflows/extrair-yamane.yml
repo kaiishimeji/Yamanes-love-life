@@ -1,16 +1,89 @@
-      - name: Preparar o jogo
+name: Rip com AssetRipper
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  rip:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      RELEASE_TAG: ""        # vazio = usa a release "Latest"
+      ZIP_NAME: "*.zip"      # nome do zip do jogo (ex: yamane.zip)
+      OUT_NAME: ProjetoUnity.zip
+    steps:
+      - name: Liberar espaco no disco
         run: |
-          mkdir -p input
-          URL="${{ github.event.inputs.game_url }}"
-          if [ -n "$URL" ]; then
-            echo "Baixando: $URL"
-            curl -L --fail -o game.zip "$URL" || { echo "ERRO: link não baixou"; exit 1; }
-            file game.zip
-            unzip -q game.zip -d input || { echo "ERRO: não é um zip válido"; exit 1; }
-          elif [ -d Game ]; then
-            cp -r Game/* input/
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Baixar o jogo da release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dl" input
+          if [ -n "$RELEASE_TAG" ]; then
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ZIP_NAME" --dir "$RUNNER_TEMP/dl"
           else
-            echo "ERRO: campo game_url vazio e não existe a pasta Game/ no repo"
-            exit 1
+            gh release download --repo "$GITHUB_REPOSITORY" --pattern "$ZIP_NAME" --dir "$RUNNER_TEMP/dl"
           fi
-          ls -la input
+          ls -la "$RUNNER_TEMP/dl"
+          for z in "$RUNNER_TEMP"/dl/*.zip; do unzip -q "$z" -d input; done
+          rm -rf "$RUNNER_TEMP/dl"
+          GAME_DIR=$(find "$PWD/input" -maxdepth 4 -type d -name "*_Data" -printf '%h\n' | head -n1)
+          test -n "$GAME_DIR" || { echo "ERRO: nao achei a pasta *_Data dentro do zip"; ls -R input | head -50; exit 1; }
+          echo "GAME_DIR=$GAME_DIR" >> $GITHUB_ENV
+          echo "Jogo em: $GAME_DIR"
+
+      - name: Baixar AssetRipper (ultima versao)
+        run: |
+          URL=$(curl -s https://api.github.com/repos/AssetRipper/AssetRipper/releases/latest \
+            | grep browser_download_url | grep -i "linux_x64" | head -n1 | cut -d '"' -f4)
+          echo "Baixando: $URL"
+          curl -L -o ar.zip "$URL"
+          mkdir -p ar && unzip -q ar.zip -d ar
+          BIN=$(find ar -type f -name "AssetRipper.GUI.Free" | head -n1)
+          chmod +x "$BIN"
+          echo "BIN=$PWD/$BIN" >> $GITHUB_ENV
+
+      - name: Iniciar servidor do AssetRipper
+        run: |
+          nohup "$BIN" --port 8888 --launch-browser=false > ar.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -s http://127.0.0.1:8888 > /dev/null && break
+            sleep 2
+          done
+          tail -n 5 ar.log
+
+      - name: Carregar e exportar projeto
+        run: |
+          curl -s -X POST http://127.0.0.1:8888/LoadFolder --data-urlencode "path=$GAME_DIR"
+          sleep 10
+          mkdir -p "$PWD/output"
+          curl -s -X POST http://127.0.0.1:8888/Export/UnityProject --data-urlencode "path=$PWD/output"
+          du -sh output
+          cat project 2>/dev/null || true
+          cat output/ProjectSettings/ProjectVersion.txt 2>/dev/null || find output -maxdepth 3 -name ProjectVersion.txt
+
+      - name: Compactar projeto
+        run: cd output && zip -qr ../$OUT_NAME . && ls -lh ../$OUT_NAME
+
+      - name: Enviar para a release (pro workflow de build usar depois)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=${RELEASE_TAG:-$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)}
+          gh release upload "$TAG" "$OUT_NAME" --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Enviar artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProjetoUnity
+          path: ProjetoUnity.zip
+
+      - name: Mostrar log do AssetRipper
+        if: always()
+        run: tail -n 80 ar.log || true
