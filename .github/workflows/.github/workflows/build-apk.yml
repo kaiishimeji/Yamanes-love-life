@@ -1,0 +1,157 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      RELEASE_TAG: ""
+      ZIP_NAME: ProjetoUnity.zip
+      APP_ID: com.kaiishimeji.yamaneslovelife
+    steps:
+      - name: Liberar espaco no disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Baixar e arrumar o projeto
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ZIP_NAME" --dir "$RUNNER_TEMP"
+          else
+            gh release download --repo "$GITHUB_REPOSITORY" --pattern "$ZIP_NAME" --dir "$RUNNER_TEMP"
+          fi
+          unzip -q "$RUNNER_TEMP/$ZIP_NAME" -d "$RUNNER_TEMP/extraido"
+          rm "$RUNNER_TEMP/$ZIP_NAME"
+          VERSION_FILE=$(find "$RUNNER_TEMP/extraido" -path '*ProjectSettings/ProjectVersion.txt' | head -n 1)
+          test -n "$VERSION_FILE" || { echo "ProjectVersion.txt nao encontrado"; exit 1; }
+          PROJ=$(dirname "$(dirname "$VERSION_FILE")")
+          mv "$PROJ" "$GITHUB_WORKSPACE/project"
+          rm -rf "$GITHUB_WORKSPACE/project/Library" "$GITHUB_WORKSPACE/project/obj" "$GITHUB_WORKSPACE/project/.vs"
+          cat "$GITHUB_WORKSPACE/project/ProjectSettings/ProjectVersion.txt"
+          ls "$GITHUB_WORKSPACE/project"
+          df -h /
+
+      - name: Criar script de build do Editor
+        run: |
+          mkdir -p project/Assets/Editor
+          cat > project/Assets/Editor/CIBuild.cs <<'EOF'
+          using System.IO;
+          using System.Linq;
+          using UnityEditor;
+          using UnityEngine;
+
+          public static class CIBuild
+          {
+              public static void Build()
+              {
+                  string appId = System.Environment.GetEnvironmentVariable("APP_ID");
+                  string workspace = System.Environment.GetEnvironmentVariable("GITHUB_WORKSPACE");
+
+                  PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, appId);
+                  PlayerSettings.bundleVersion = "0.1";
+                  PlayerSettings.Android.bundleVersionCode = 1;
+                  PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel22;
+                  PlayerSettings.Android.targetSdkVersion = AndroidSdkVersions.AndroidApiLevelAuto;
+                  PlayerSettings.SetScriptingBackend(BuildTargetGroup.Android, ScriptingImplementation.IL2CPP);
+                  PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
+                  PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
+                  PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new UnityEngine.Rendering.GraphicsDeviceType[] { UnityEngine.Rendering.GraphicsDeviceType.OpenGLES3 });
+                  PlayerSettings.SetManagedStrippingLevel(BuildTargetGroup.Android, ManagedStrippingLevel.Disabled);
+                  PlayerSettings.Android.useCustomKeystore = false;
+                  EditorUserBuildSettings.buildAppBundle = false;
+                  PlayerSettings.defaultInterfaceOrientation = UIOrientation.AutoRotation;
+                  PlayerSettings.allowedAutorotateToPortrait = false;
+                  PlayerSettings.allowedAutorotateToPortraitUpsideDown = false;
+                  PlayerSettings.allowedAutorotateToLandscapeLeft = true;
+                  PlayerSettings.allowedAutorotateToLandscapeRight = true;
+
+                  string[] scenes = EditorBuildSettings.scenes.Where(s => s.enabled).Select(s => s.path).ToArray();
+                  if (scenes.Length == 0)
+                  {
+                      Debug.LogWarning("Nenhuma cena ativa. Usando todas as cenas de Assets.");
+                      scenes = AssetDatabase.FindAssets("t:Scene").Select(AssetDatabase.GUIDToAssetPath).Where(p => p.StartsWith("Assets/")).ToArray();
+                  }
+                  Debug.Log("Cenas no build: " + scenes.Length);
+
+                  string outDir = Path.Combine(workspace, "build");
+                  Directory.CreateDirectory(outDir);
+
+                  var options = new BuildPlayerOptions
+                  {
+                      scenes = scenes,
+                      locationPathName = Path.Combine(outDir, "Yamane.apk"),
+                      target = BuildTarget.Android,
+                      options = BuildOptions.CompressWithLz4
+                  };
+
+                  var report = BuildPipeline.BuildPlayer(options);
+                  if (report.summary.result != UnityEditor.Build.Reporting.BuildResult.Succeeded)
+                  {
+                      EditorApplication.Exit(1);
+                  }
+              }
+          }
+          EOF
+
+      - name: Instalar Unity Hub 3.22.6 (versao antiga, caminho /opt)
+        run: |
+          wget -qO - https://hub.unity3d.com/linux/keys/public | gpg --dearmor | sudo tee /usr/share/keyrings/Unity_Technologies_ApS.gpg >/dev/null
+          sudo sh -c 'echo "deb [signed-by=/usr/share/keyrings/Unity_Technologies_ApS.gpg] https://hub.unity3d.com/linux/repos/deb stable main" > /etc/apt/sources.list.d/unityhub.list'
+          printf 'Package: unityhub\nPin: version 3.22.6\nPin-Priority: 1001\n' | sudo tee /etc/apt/preferences.d/unityhub >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends unityhub=3.22.6 ffmpeg xvfb
+          sudo sed -i 's/^\(.*DISPLAY=:.*XAUTHORITY=.*\)\( "\$@" \)2>&1$/\1\2/' /usr/bin/xvfb-run
+          if [ ! -x /opt/unityhub/unityhub ] && [ -x /usr/lib/unityhub/unityhub ]; then
+            sudo ln -s /usr/lib/unityhub /opt/unityhub
+          fi
+          printf '#!/bin/bash\nxvfb-run --auto-servernum /opt/unityhub/unityhub "$@" 2>/dev/null' | sudo tee /usr/bin/unity-hub >/dev/null
+          sudo chmod 777 /usr/bin/unity-hub
+          ls -la /opt/unityhub/unityhub
+
+      - name: Instalar a Unity do projeto (com modulo Android)
+        uses: RageAgainstThePixel/unity-setup@v1
+        with:
+          version-file: ${{ github.workspace }}/project/ProjectSettings/ProjectVersion.txt
+          build-targets: Android
+
+      - name: Ativar licenca Personal
+        uses: RageAgainstThePixel/activate-unity-license@v1
+        with:
+          license: personal
+          username: ${{ secrets.UNITY_EMAIL }}
+          password: ${{ secrets.UNITY_PASSWORD }}
+
+      - name: Compilar o APK
+        uses: RageAgainstThePixel/unity-action@v1
+        with:
+          log-name: build-apk
+          args: -quit -batchmode -nographics -projectPath ${{ github.workspace }}/project -buildTarget Android -executeMethod CIBuild.Build
+
+      - name: Enviar o APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Yamane-APK
+          path: build/*.apk
+          if-no-files-found: error
+
+      - name: Resumo dos erros do Unity
+        if: failure()
+        run: |
+          LOGS="$HOME/.config/unity3d/Editor.log $(find "$RUNNER_TEMP" "$GITHUB_WORKSPACE" "$HOME" -name '*.log' -size +200k 2>/dev/null | head -5)"
+          for f in $LOGS; do
+            [ -f "$f" ] || continue
+            echo "=============== $f ($(wc -l < "$f") linhas)"
+            echo "--- erros de compilacao (error CS):"
+            grep -E "error CS[0-9]+" "$f" | sed 's/^.*Assets\//Assets\//' | awk '!seen[$0]++' | head -40
+            echo "--- outras falhas:"
+            grep -nE "Scripts have compiler errors|Build Failed|BuildFailedException|Aborting batchmode|Android SDK|NDK|Gradle|FAILURE|Exception:" "$f" | awk '!seen[$0]++' | head -30
+          done
