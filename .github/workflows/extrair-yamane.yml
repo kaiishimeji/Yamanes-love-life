@@ -1,0 +1,87 @@
+name: Extrair Build Yamane (AssetRipper)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mediafire_url:
+        description: 'Cole aqui o link do MediaFire da build (.zip ou .rar)'
+        required: true
+        type: string
+
+jobs:
+  rip-assets:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Instalar dependências (7zip, curl, python3-bs4)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full unrar curl python3-pip
+          pip install requests beautifulsoup4
+
+      - name: Baixar build do MediaFire
+        env:
+          MF_URL: ${{ github.event.inputs.mediafire_url }}
+        run: |
+          python3 -c "
+          import os, requests
+          from bs4 import BeautifulSoup
+
+          url = os.environ['MF_URL']
+          headers = {'User-Agent': 'Mozilla/5.0'}
+          r = requests.get(url, headers=headers)
+          soup = BeautifulSoup(r.text, 'html.parser')
+          btn = soup.find('a', {'id': 'downloadButton'})
+          if not btn:
+              raise Exception('Link direto do MediaFire não encontrado. Verifique se o link está público.')
+          dl_url = btn['href']
+          print('Baixando de:', dl_url)
+          with requests.get(dl_url, stream=True, headers=headers) as req:
+              req.raise_for_status()
+              with open('game_build.archive', 'wb') as f:
+                  for chunk in req.iter_content(chunk_size=8192):
+                      f.write(chunk)
+          "
+          ls -lh game_build.archive
+
+      - name: Descompactar Build do Jogo
+        run: |
+          mkdir -p ./GameBuild
+          7z x game_build.archive -o./GameBuild -y
+          rm game_build.archive
+          ls -la ./GameBuild
+
+      - name: Baixar AssetRipper (Linux x64)
+        run: |
+          mkdir -p ./AssetRipper
+          cd ./AssetRipper
+          # Pega a última release do AssetRipper para Linux x64
+          DOWNLOAD_URL=$(curl -s https://api.github.com/repos/AssetRipper/AssetRipper/releases/latest | grep "browser_download_url.*linux_x64.zip" | cut -d '"' -f 4 | head -n 1)
+          echo "Baixando AssetRipper de: $DOWNLOAD_URL"
+          curl -L -o assetripper.zip "$DOWNLOAD_URL"
+          unzip assetripper.zip
+          chmod +x AssetRipper*
+
+      - name: Executar AssetRipper (Modo CLI/Headless)
+        run: |
+          mkdir -p ./ProjetoExtraido
+          # Localiza a subpasta real onde está o executável do jogo (onde fica a pasta *_Data)
+          GAME_DIR=$(find ./GameBuild -type d -name "*_Data" -exec dirname {} \; | head -n 1)
+          echo "Pasta do jogo encontrada em: $GAME_DIR"
+          
+          # Roda o AssetRipper exportando direto para ProjetoExtraido
+          ./AssetRipper/AssetRipper.GUI.Free --headless --input "$GAME_DIR" --output "./ProjetoExtraido" || \
+          ./AssetRipper/AssetRipper.Console --input "$GAME_DIR" --output "./ProjetoExtraido"
+
+      - name: Compactar Projeto Unity Extraído
+        run: |
+          cd ./ProjetoExtraido
+          7z a -tzip -mx=5 ../Yamane_UnityProject.zip ./*
+          ls -lh ../Yamane_UnityProject.zip
+
+      - name: Enviar Projeto Extraído como Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Yamane-UnityProject
+          path: Yamane_UnityProject.zip
+          retention-days: 5
