@@ -1,65 +1,73 @@
-name: Extrair Build Yamane (AssetRipper)
+name: Rip com AssetRipper
 
 on:
   workflow_dispatch:
     inputs:
-      direct_url:
-        description: 'Cole aqui o link direto da Release do GitHub (.zip ou .rar)'
-        required: true
-        type: string
+      game_url:
+        description: "Link direto do .zip do jogo (deixe vazio para usar a pasta Game/ do repo)"
+        required: false
+        default: ""
 
 jobs:
-  rip-assets:
+  rip:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Instalar dependências (7zip, curl)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y p7zip-full unrar curl
+      - uses: actions/checkout@v4
 
-      - name: Baixar build do link direto
-        env:
-          DL_URL: ${{ github.event.inputs.direct_url }}
+      - name: Preparar o jogo
         run: |
-          curl -L -o game_build.archive "$DL_URL"
-          ls -lh game_build.archive
+          mkdir -p input
+          if [ -n "${{ github.event.inputs.game_url }}" ]; then
+            curl -L -o game.zip "${{ github.event.inputs.game_url }}"
+            unzip -q game.zip -d input
+          else
+            cp -r Game/* input/
+          fi
+          echo "Conteúdo de input:"
+          ls -la input
 
-      - name: Descompactar Build do Jogo
+      - name: Baixar AssetRipper (última versão)
         run: |
-          mkdir -p ./GameBuild
-          7z x game_build.archive -o./GameBuild -y
-          rm game_build.archive
-          ls -la ./GameBuild
+          URL=$(curl -s https://api.github.com/repos/AssetRipper/AssetRipper/releases/latest \
+            | grep browser_download_url | grep -i "linux_x64" | head -n1 | cut -d '"' -f4)
+          echo "Baixando: $URL"
+          curl -L -o ar.zip "$URL"
+          mkdir -p ar && unzip -q ar.zip -d ar
+          BIN=$(find ar -type f -name "AssetRipper.GUI.Free" | head -n1)
+          chmod +x "$BIN"
+          echo "BIN=$PWD/$BIN" >> $GITHUB_ENV
 
-      - name: Baixar AssetRipper (Linux x64)
+      - name: Iniciar servidor do AssetRipper
         run: |
-          mkdir -p ./AssetRipper
-          cd ./AssetRipper
-          DOWNLOAD_URL=$(curl -s https://api.github.com/repos/AssetRipper/AssetRipper/releases/latest | grep "browser_download_url.*linux_x64.zip" | cut -d '"' -f 4 | head -n 1)
-          echo "Baixando AssetRipper de: $DOWNLOAD_URL"
-          curl -L -o assetripper.zip "$DOWNLOAD_URL"
-          unzip assetripper.zip
-          chmod +x AssetRipper*
+          nohup "$BIN" --port 8888 --launch-browser=false > ar.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -s http://127.0.0.1:8888 > /dev/null && break
+            sleep 2
+          done
+          tail -n 5 ar.log
 
-      - name: Executar AssetRipper (Modo CLI/Headless)
+      - name: Carregar e exportar projeto
         run: |
-          mkdir -p ./ProjetoExtraido
-          GAME_DIR=$(find ./GameBuild -type d -name "*_Data" -exec dirname {} \; | head -n 1)
-          echo "Pasta do jogo encontrada em: $GAME_DIR"
-          
-          ./AssetRipper/AssetRipper.GUI.Free --headless --input "$GAME_DIR" --output "./ProjetoExtraido" || \
-          ./AssetRipper/AssetRipper.Console --input "$GAME_DIR" --output "./ProjetoExtraido"
+          # Se o jogo estiver dentro de uma subpasta, ajuste este caminho
+          GAME_DIR=$(find "$PWD/input" -type d -name "*_Data" -printf '%h\n' | head -n1)
+          GAME_DIR=${GAME_DIR:-$PWD/input}
+          echo "Carregando: $GAME_DIR"
+          curl -s -X POST http://127.0.0.1:8888/LoadFolder --data-urlencode "path=$GAME_DIR"
+          sleep 5
+          mkdir -p "$PWD/output"
+          curl -s -X POST http://127.0.0.1:8888/Export/UnityProject --data-urlencode "path=$PWD/output"
+          echo "Exportado:"
+          du -sh output
 
-      - name: Compactar Projeto Unity Extraído
-        run: |
-          cd ./ProjetoExtraido
-          7z a -tzip -mx=5 ../Yamane_UnityProject.zip ./*
-          ls -lh ../Yamane_UnityProject.zip
+      - name: Mostrar log em caso de erro
+        if: failure()
+        run: cat ar.log
 
-      - name: Enviar Projeto Extraído como Artifact
+      - name: Compactar projeto
+        run: cd output && zip -qr ../ProjetoUnity.zip .
+
+      - name: Enviar artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Yamane-UnityProject
-          path: Yamane_UnityProject.zip
-          retention-days: 5
+          name: ProjetoUnity
+          path: ProjetoUnity.zip
