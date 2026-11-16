@@ -111,4 +111,11 @@ jobs:
           gh release upload "$TAG" "$OUT_NAME" --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Enviar artifact
-        uses: actions/upload-artifact@
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProjetoUnity
+          path: ProjetoUnity.zip
+
+      - name: Mostrar log do AssetRipper
+        if: always()
+        run: tail -n 80 ar.log || true
