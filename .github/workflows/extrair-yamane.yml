@@ -43,33 +43,65 @@ jobs:
           URL=$(curl -s https://api.github.com/repos/AssetRipper/AssetRipper/releases/latest \
             | grep browser_download_url | grep -i "linux_x64" | head -n1 | cut -d '"' -f4)
           echo "Baixando: $URL"
-          curl -L -o ar.zip "$URL"
-          mkdir -p ar && unzip -q ar.zip -d ar
+          curl -L -o ar_pkg "$URL"
+          mkdir -p ar
+          case "$URL" in
+            *.tar.xz) tar -xJf ar_pkg -C ar ;;
+            *.tar.gz) tar -xzf ar_pkg -C ar ;;
+            *.zip)    unzip -q ar_pkg -d ar ;;
+          esac
           BIN=$(find ar -type f -name "AssetRipper.GUI.Free" | head -n1)
+          if [ -z "$BIN" ]; then
+            BIN=$(find ar -type f -iname "AssetRipper*" ! -name "*.dll" ! -name "*.pdb" ! -name "*.json" | head -n1)
+          fi
+          test -n "$BIN" || { echo "ERRO: executavel nao encontrado"; find ar | head -40; exit 1; }
           chmod +x "$BIN"
           echo "BIN=$PWD/$BIN" >> $GITHUB_ENV
+          echo "Executavel: $BIN"
 
       - name: Iniciar servidor do AssetRipper
         run: |
-          nohup "$BIN" --port 8888 --launch-browser=false > ar.log 2>&1 &
-          for i in $(seq 1 30); do
-            curl -s http://127.0.0.1:8888 > /dev/null && break
+          start_server() {
+            nohup "$BIN" --port 8888 "$1" > ar.log 2>&1 &
+            for i in $(seq 1 20); do
+              curl -s -o /dev/null http://127.0.0.1:8888 && return 0
+              sleep 2
+            done
+            return 1
+          }
+          if start_server "--headless"; then
+            echo "Servidor ok (--headless)"
+          else
+            echo "--headless falhou, tentando --launch-browser=false"
+            pkill -f AssetRipper || true
             sleep 2
-          done
+            start_server "--launch-browser=false" || { echo "ERRO: servidor nao subiu"; cat ar.log; exit 1; }
+            echo "Servidor ok (--launch-browser=false)"
+          fi
           tail -n 5 ar.log
 
       - name: Carregar e exportar projeto
         run: |
-          curl -s -X POST http://127.0.0.1:8888/LoadFolder --data-urlencode "path=$GAME_DIR"
-          sleep 10
+          echo "Carregando: $GAME_DIR"
+          curl -s -X POST http://127.0.0.1:8888/LoadFolder --data-urlencode "path=$GAME_DIR" -w "\nLoadFolder HTTP %{http_code}\n"
+          sleep 15
           mkdir -p "$PWD/output"
-          curl -s -X POST http://127.0.0.1:8888/Export/UnityProject --data-urlencode "path=$PWD/output"
+          CODE=$(curl -s -o export_resp.txt -w "%{http_code}" -X POST http://127.0.0.1:8888/Export/UnityProject --data-urlencode "path=$PWD/output")
+          echo "Export/UnityProject HTTP $CODE"
+          if [ "$CODE" != "200" ] && [ "$CODE" != "302" ]; then
+            CODE=$(curl -s -o export_resp.txt -w "%{http_code}" -X POST http://127.0.0.1:8888/Export --data-urlencode "path=$PWD/output")
+            echo "Export HTTP $CODE"
+          fi
+          head -c 500 export_resp.txt || true
+          echo
           du -sh output
-          cat project 2>/dev/null || true
-          cat output/ProjectSettings/ProjectVersion.txt 2>/dev/null || find output -maxdepth 3 -name ProjectVersion.txt
+          find output -maxdepth 3 -name ProjectVersion.txt
+          test "$(find output -type f | wc -l)" -gt 0 || { echo "ERRO: nada foi exportado"; exit 1; }
 
       - name: Compactar projeto
-        run: cd output && zip -qr ../$OUT_NAME . && ls -lh ../$OUT_NAME
+        run: |
+          cd output && zip -qr "../$OUT_NAME" .
+          ls -lh "../$OUT_NAME"
 
       - name: Enviar para a release (pro workflow de build usar depois)
         env:
@@ -79,11 +111,4 @@ jobs:
           gh release upload "$TAG" "$OUT_NAME" --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Enviar artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ProjetoUnity
-          path: ProjetoUnity.zip
-
-      - name: Mostrar log do AssetRipper
-        if: always()
-        run: tail -n 80 ar.log || true
+        uses: actions/upload-artifact@
